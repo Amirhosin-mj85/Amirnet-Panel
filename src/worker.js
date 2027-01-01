@@ -819,7 +819,7 @@ async function logout(){await fetch('/api/logout',{method:'POST'});location.relo
 async function validateConfigs(){
   const d=await fetch('/api/tools/validate',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({text:$('tool_configs').value})}).then(r=>r.json());
   const clean=(d.results||[]).filter(r=>r.ok).map(r=>r.line);
-  $('tool_validate_out').textContent='کل: '+d.total+' · سالم و یکتا: '+d.valid+'\\n'+(d.results||[]).map(r=>(r.ok?'✅ ':'❌ ')+r.protocol+' '+(r.error||'')).join('\\n')+(clean.length?'\n\nنسخه تمیز:\n'+clean.join('\\n'):'');
+  $('tool_validate_out').textContent='کل: '+d.total+' · سالم و یکتا: '+d.valid+'\\n'+(d.results||[]).map(r=>(r.ok?'✅ ':'❌ ')+r.protocol+' '+(r.error||'')).join('\\n')+(clean.length?'\\n\\nنسخه تمیز:\\n'+clean.join('\\n'):'');
 }
 async function diagnose(){
   $('tool_diag_out').textContent='در حال بررسی...';
