@@ -1,0 +1,17 @@
+{
+  "name": "amirnet-panel",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Amirnet Panel — personal serverless proxy subscription panel on Cloudflare Workers + D1",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:create": "wrangler d1 create amirnet-db",
+    "db:init": "wrangler d1 execute amirnet-db --remote --file=schema.sql",
+    "secret:password": "wrangler secret put ADMIN_PASSWORD"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}

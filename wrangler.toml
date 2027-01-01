@@ -1,0 +1,15 @@
+name = "amirnet-panel"
+main = "src/worker.js"
+compatibility_date = "2026-01-01"
+workers_dev = true
+
+# D1 database binding.
+# 1) Create it:  npx wrangler d1 create amirnet-db
+# 2) Put the printed database_id below.
+[[d1_databases]]
+binding = "DB"
+database_name = "amirnet-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+# Admin password is a secret, never commit it:
+#   npx wrangler secret put ADMIN_PASSWORD
