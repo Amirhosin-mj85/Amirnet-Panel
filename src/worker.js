@@ -5,7 +5,7 @@ import { connect } from "cloudflare:sockets";
 
 const BRAND = "Amirnet";
 const BRAND_FA = "امیرنت";
-const VERSION = "2.1.0";
+const VERSION = "2.1.1";
 
 /* ---------------- helpers ---------------- */
 const enc = new TextEncoder();
@@ -187,14 +187,16 @@ function buildConfigs(u, host, settings, profile = "") {
 function buildClash(u, host, settings) {
   const fp = settings.fingerprint || "chrome";
   const proxies = [];
+  const names = [];
   for (const loc of parseLocations(settings, host)) {
     const sni = loc.sni || settings.sni || host;
     const name = `${BRAND}-${u.name}${loc.label ? "-" + loc.label : ""}`;
+    names.push(`"${name}-VLESS"`, `"${name}-Trojan"`);
     proxies.push(`  - {name: "${name}-VLESS", type: vless, server: ${loc.address}, port: 443, uuid: ${u.id}, network: ws, tls: true, servername: ${sni}, client-fingerprint: ${fp}, ws-opts: {path: /ws/${u.id}, headers: {Host: ${host}}}}`);
     proxies.push(`  - {name: "${name}-Trojan", type: trojan, server: ${loc.address}, port: 443, password: ${u.id}, network: ws, sni: ${sni}, client-fingerprint: ${fp}, ws-opts: {path: /ws/${u.id}, headers: {Host: ${host}}}}`);
   }
   const dns = DNS_PROFILES[settings.dns_profile] || DNS_PROFILES.cloudflare;
-  return `mixed-port: 7890\nallow-lan: true\nmode: rule\ndns:\n  enable: true\n  nameserver: [${dns.dns}]\nproxies:\n${proxies.join("\n")}\nproxy-groups:\n  - {name: ${BRAND}, type: select, proxies: [DIRECT]}\nrules:\n  - MATCH,${BRAND}\n`;
+  return `mixed-port: 7890\nallow-lan: true\nmode: rule\ndns:\n  enable: true\n  nameserver: [${dns.dns}]\nproxies:\n${proxies.join("\n")}\nproxy-groups:\n  - {name: ${BRAND}, type: select, proxies: [${names.join(", ")}, DIRECT]}\nrules:\n  - MATCH,${BRAND}\n`;
 }
 function buildSingbox(u, host, settings) {
   const outbounds = [];
