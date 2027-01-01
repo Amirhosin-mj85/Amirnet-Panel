@@ -1,11 +1,11 @@
 // Amirnet Panel — a personal, serverless proxy subscription panel
 // running entirely on Cloudflare Workers + D1.
-// Written from scratch for Amirhosin Mohammadjani (امیرحسین محمدجانی).
+// Developer: تیم رسانه ای ثارالله-واحد مهندسی و امنیت شبکه(اینترنت،رفع فیلترینگ،دکتری و هلدینگ ارتباطات و فناوری اطلاعات)
 import { connect } from "cloudflare:sockets";
 
 const BRAND = "Amirnet";
 const BRAND_FA = "امیرنت";
-const VERSION = "2.2.1";
+const VERSION = "2.4.0";
 
 /* ---------------- helpers ---------------- */
 const enc = new TextEncoder();
@@ -113,19 +113,62 @@ function expireAt(u) {
 }
 
 /* ---------------- auth ---------------- */
+/* Admin password: the default below is used for the first login.
+   Once changed in-panel, a PBKDF2 hash in D1 settings overrides it and
+   the default password no longer works. */
+const DEFAULT_ADMIN_PASSWORD = "Sarallah-1405";
+const b64 = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes)));
+const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+async function pbkdf2Hex(password, salt, iterations) {
+  const key = await crypto.subtle.importKey("raw", enc.encode(password), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", salt, iterations, hash: "SHA-256" }, key, 256);
+  return [...new Uint8Array(bits)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+async function hashAdminPassword(password) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iterations = 100000;
+  const hash = await pbkdf2Hex(password, salt, iterations);
+  return `pbkdf2$${iterations}$${b64(salt)}$${hash}`;
+}
+async function getStoredPasswordHash(env) {
+  if (!env.DB) return "";
+  try {
+    const row = await env.DB.prepare("SELECT value FROM settings WHERE key = 'admin_password_hash'").first();
+    return row?.value || "";
+  } catch { return ""; }
+}
+async function verifyAdminPassword(env, candidate) {
+  const stored = await getStoredPasswordHash(env);
+  if (stored) {
+    const parts = stored.split("$");
+    if (parts.length !== 4 || parts[0] !== "pbkdf2") return false;
+    const hash = await pbkdf2Hex(String(candidate || ""), unb64(parts[2]), Number(parts[1]) || 100000);
+    return timingSafeEqual(hash, parts[3]);
+  }
+  const a = await sha256hex(String(candidate || ""));
+  const b = await sha256hex(DEFAULT_ADMIN_PASSWORD);
+  return timingSafeEqual(a, b);
+}
+async function sessionKey(env) {
+  const stored = await getStoredPasswordHash(env);
+  return stored || DEFAULT_ADMIN_PASSWORD;
+}
+async function adminConfigured(env) {
+  return true; // default password always exists until changed in-panel
+}
 async function makeSession(env) {
   const exp = nowSec() + 7 * 86400;
-  const sig = await hmacHex(env.ADMIN_PASSWORD || "", `amirnet.${exp}`);
+  const sig = await hmacHex(await sessionKey(env), `amirnet.${exp}`);
   return `${exp}.${sig}`;
 }
 async function isAdmin(req, env) {
-  if (!env.ADMIN_PASSWORD) return false;
+  if (!(await adminConfigured(env))) return false;
   const cookie = req.headers.get("cookie") || "";
   const m = cookie.match(/amirnet_session=([^;]+)/);
   if (!m) return false;
   const [exp, sig] = decodeURIComponent(m[1]).split(".");
   if (!exp || !sig || Number(exp) < nowSec()) return false;
-  const expect = await hmacHex(env.ADMIN_PASSWORD, `amirnet.${exp}`);
+  const expect = await hmacHex(await sessionKey(env), `amirnet.${exp}`);
   return timingSafeEqual(sig, expect);
 }
 
@@ -447,15 +490,12 @@ async function api(req, env, url) {
   const method = req.method;
   if (path === "/api/login" && method === "POST") {
     const { password } = await req.json().catch(() => ({}));
-    if (!env.ADMIN_PASSWORD) return json({ ok: false, error: "ADMIN_PASSWORD secret is not set" }, 500);
     const ipHash = await sha256hex(req.headers.get("cf-connecting-ip") || "unknown");
     if (env.DB) {
       const row = await env.DB.prepare("SELECT * FROM login_attempts WHERE ip_hash = ?").bind(ipHash).first().catch(() => null);
       if (row && row.fails >= 5 && nowSec() - row.last_at < 600) return json({ ok: false, error: "تلاش زیاد؛ ۱۰ دقیقه صبر کنید" }, 429);
     }
-    const a = await sha256hex(String(password || ""));
-    const b = await sha256hex(env.ADMIN_PASSWORD);
-    if (!timingSafeEqual(a, b)) {
+    if (!(await verifyAdminPassword(env, password))) {
       if (env.DB) await env.DB.prepare("INSERT INTO login_attempts (ip_hash, fails, last_at) VALUES (?, 1, ?) ON CONFLICT(ip_hash) DO UPDATE SET fails = fails + 1, last_at = excluded.last_at").bind(ipHash, nowSec()).run().catch(() => {});
       return json({ ok: false, error: "رمز اشتباه است" }, 401);
     }
@@ -470,6 +510,25 @@ async function api(req, env, url) {
   }
   if (!(await isAdmin(req, env))) return json({ ok: false, error: "unauthorized" }, 401);
   if (!env.DB) return json({ ok: false, error: "D1 binding (DB) is not configured" }, 500);
+
+  if (path === "/api/change-password" && method === "POST") {
+    const body = await req.json().catch(() => ({}));
+    const current = String(body.current_password || "");
+    const next = String(body.new_password || "");
+    const confirm = String(body.confirm_password || "");
+    if (!current || !next || !confirm) return json({ ok: false, error: "هر سه خانه را پر کنید: رمز فعلی، رمز جدید و تکرار رمز جدید" }, 400);
+    if (next.length < 8) return json({ ok: false, error: "رمز جدید باید دست‌کم ۸ نویسه باشد" }, 400);
+    if (next !== confirm) return json({ ok: false, error: "رمز جدید و تکرار آن یکی نیستند" }, 400);
+    if (next === current) return json({ ok: false, error: "رمز جدید نباید همان رمز فعلی باشد" }, 400);
+    if (!(await verifyAdminPassword(env, current))) return json({ ok: false, error: "رمز فعلی اشتباه است" }, 401);
+    const stored = await hashAdminPassword(next);
+    await env.DB.prepare("INSERT INTO settings (key, value) VALUES ('admin_password_hash', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(stored).run();
+    await audit(env, "admin.password_change", "");
+    const session = await makeSession(env);
+    return json({ ok: true, message: "رمز مدیر تغییر کرد؛ از حالا با رمز جدید وارد شوید" }, 200, {
+      "set-cookie": `amirnet_session=${encodeURIComponent(session)}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${7 * 86400}`,
+    });
+  }
 
   if (path === "/api/users" && method === "GET") {
     const { results } = await env.DB.prepare("SELECT * FROM users ORDER BY created_at DESC").all();
@@ -641,12 +700,13 @@ function loginPage(error = "") {
 <body><div class="center"><div class="card login">
 <div class="logo"><div class="badge">🌐</div><div><h1>پنل ${BRAND_FA}</h1><div class="sub">${BRAND} Panel · مدیریت اشتراک و کانفیگ</div></div></div>
 <p><small>برای ورود به پنل، رمز مدیر را وارد کنید.</small></p>
+<p><small>سازنده و توسعه‌دهنده: تیم رسانه ای ثارالله-واحد مهندسی و امنیت شبکه(اینترنت،رفع فیلترینگ،دکتری و هلدینگ ارتباطات و فناوری اطلاعات)</small></p>
 ${error ? `<p style="color:#fca5a5">${esc(error)}</p>` : ""}
 <form id="f"><label>رمز مدیر</label><input type="password" id="p" required autocomplete="current-password">
 <button style="width:100%">ورود به پنل</button></form>
-<p><small>ساخته‌شده برای امیرحسین محمدجانی · نسخه ${VERSION}</small></p></div></div>
+<p><small>سازنده و توسعه‌دهنده: تیم رسانه ای ثارالله-واحد مهندسی و امنیت شبکه(اینترنت،رفع فیلترینگ،دکتری و هلدینگ ارتباطات و فناوری اطلاعات) · نسخه ${VERSION}</small></p></div></div>
 <script>
-document.getElementById('f').onsubmit=async e=>{e.preventDefault();
+const lf=document.getElementById('f');if(lf)lf.onsubmit=async e=>{e.preventDefault();
 const r=await fetch('/api/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({password:document.getElementById('p').value})});
 const d=await r.json(); if(d.ok) location.reload(); else alert(d.error||'خطا');};
 </script></body></html>`;
@@ -700,7 +760,14 @@ function panelPage() {
   <div class="card"><b>🛡️ سایفون (Psiphon)</b>
     <p><small>سایفون را فقط از منبع رسمی خودش بگیرید: <a href="https://psiphon.ca" target="_blank" rel="noopener">psiphon.ca</a> — نسخه دست‌کاری‌شده نصب نکنید.</small></p></div>
   <div class="card"><b>🔐 مدیر، رمز و حریم خصوصی</b>
-    <p><small>ورود مدیر با رمز محافظت می‌شود؛ بعد از ۵ تلاش اشتباه، ورود ۱۰ دقیقه قفل می‌شود. نشست مدیر ۱۲ ساعت اعتبار دارد و کوکی آن HttpOnly و Secure است. داده‌ها فقط در دیتابیس D1 خودتان روی کلودفلر نگه داشته می‌شوند و به هیچ جای دیگری فرستاده نمی‌شوند. برای تغییر رمز مدیر، در کلودفلر بخش Workers ← amirnet-panel ← Settings ← Variables and Secrets مقدار ADMIN_PASSWORD را عوض کنید.</small></p>
+    <p><small>ورود مدیر با رمز محافظت می‌شود؛ بعد از ۵ تلاش اشتباه، ورود ۱۰ دقیقه قفل می‌شود. نشست مدیر ۱۲ ساعت اعتبار دارد و کوکی آن HttpOnly و Secure است. داده‌ها فقط در دیتابیس D1 خودتان روی کلودفلر نگه داشته می‌شوند و به هیچ جای دیگری فرستاده نمی‌شوند. رمز پیش‌فرض مدیر Sarallah-1405 است؛ بعد از اولین ورود برای امنیت بیشتر آن را از بخش «تغییر رمز مدیر» همین‌جا عوض کنید. بعد از تغییر رمز، رمز پیش‌فرض دیگر کار نمی‌کند و فقط رمز جدید معتبر است؛ تغییر رمز هر چند بار دلخواه ممکن است.</small></p>
+    <div style="margin-top:12px"><b>🔑 تغییر رمز مدیر</b>
+    <p><small>هر وقت خواستید رمز ورود پنل را همین‌جا عوض کنید؛ رمز جدید بلافاصله جای رمز قبلی را می‌گیرد و نشست‌های قبلی باطل می‌شوند.</small></p>
+    <label>رمز فعلی</label><input type="password" id="pw_current" autocomplete="current-password">
+    <label>رمز جدید (دست‌کم ۸ نویسه)</label><input type="password" id="pw_new" autocomplete="new-password">
+    <label>تکرار رمز جدید</label><input type="password" id="pw_confirm" autocomplete="new-password">
+    <div class="row" style="margin-top:10px"><button onclick="changePassword()">تغییر رمز مدیر</button></div>
+    <pre id="pw_out" style="white-space:pre-wrap"></pre></div>
     <div class="row"><button class="ghost" onclick="logout()">خروج امن مدیر</button></div></div>
   <div class="card"><b>🔔 بروزرسانی‌ها و گزارش فعالیت</b>
     <p><small>آخرین تغییرات مخزن گیت‌هاب امیرنت و فعالیت‌های مدیر.</small></p>
@@ -798,6 +865,10 @@ async function saveUser(){
   const d=await r.json(); if(!d.ok)return alert(d.error||'خطا');
   closeModal('userModal'); load();
 }
+async function changePassword(){const out=$('pw_out');out.textContent='در حال تغییر رمز...';
+  const d=await fetch('/api/change-password',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({current_password:$('pw_current').value,new_password:$('pw_new').value,confirm_password:$('pw_confirm').value})}).then(r=>r.json()).catch(()=>({ok:false,error:'خطای شبکه'}));
+  out.textContent=d.ok?'✅ رمز مدیر تغییر کرد؛ از حالا با رمز جدید وارد شوید.':('❌ '+(d.error||'تغییر رمز انجام نشد'));
+  if(d.ok){$('pw_current').value='';$('pw_new').value='';$('pw_confirm').value='';}}
 async function delUser(id){if(!confirm('این کاربر حذف شود؟'))return;await fetch('/api/users/'+id,{method:'DELETE'});load()}
 async function resetUser(id){if(!confirm('مصرف و زمان این کاربر ریست شود؟'))return;await fetch('/api/users/'+id+'/reset',{method:'POST'});load()}
 async function openSettings(){const d=await fetch('/api/settings').then(r=>r.json());const s=d.settings||{};
@@ -921,9 +992,6 @@ async function handleFetch(req, env, ctx) {
     if (path.startsWith("/api/")) return api(req, env, url);
 
     if (path === "/" || path === "/panel") {
-      if (!env.ADMIN_PASSWORD) {
-        return html(loginPage("رمز مدیر هنوز تنظیم نشده است؛ در کلودفلر متغیر ADMIN_PASSWORD را به‌صورت Secret اضافه کنید."));
-      }
       return html((await isAdmin(req, env)) ? panelPage() : loginPage());
     }
     return new Response("Amirnet Panel", { status: 404 });
