@@ -643,6 +643,16 @@ function statusPage(u, host) {
 /* ---------------- entry ---------------- */
 export default {
   async fetch(req, env, ctx) {
+    try {
+      return await handleFetch(req, env, ctx);
+    } catch (err) {
+      console.error("Amirnet error:", err && err.stack || err);
+      return json({ ok: false, error: String(err && err.message || err) }, 500);
+    }
+  },
+};
+
+async function handleFetch(req, env, ctx) {
     const url = new URL(req.url);
     const path = url.pathname;
     try {
@@ -689,5 +699,4 @@ export default {
       return html((await isAdmin(req, env)) ? panelPage() : loginPage());
     }
     return new Response("Amirnet Panel", { status: 404 });
-  },
-};
+}
