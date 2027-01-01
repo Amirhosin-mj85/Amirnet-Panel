@@ -5,7 +5,7 @@ import { connect } from "cloudflare:sockets";
 
 const BRAND = "Amirnet";
 const BRAND_FA = "امیرنت";
-const VERSION = "2.2.0";
+const VERSION = "2.2.1";
 
 /* ---------------- helpers ---------------- */
 const enc = new TextEncoder();
@@ -819,25 +819,25 @@ async function logout(){await fetch('/api/logout',{method:'POST'});location.relo
 async function validateConfigs(){
   const d=await fetch('/api/tools/validate',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({text:$('tool_configs').value})}).then(r=>r.json());
   const clean=(d.results||[]).filter(r=>r.ok).map(r=>r.line);
-  $('tool_validate_out').textContent='کل: '+d.total+' · سالم و یکتا: '+d.valid+'\n'+(d.results||[]).map(r=>(r.ok?'✅ ':'❌ ')+r.protocol+' '+(r.error||'')).join('\n')+(clean.length?'\n\nنسخه تمیز:\n'+clean.join('\n'):'');
+  $('tool_validate_out').textContent='کل: '+d.total+' · سالم و یکتا: '+d.valid+'\\n'+(d.results||[]).map(r=>(r.ok?'✅ ':'❌ ')+r.protocol+' '+(r.error||'')).join('\\n')+(clean.length?'\n\nنسخه تمیز:\n'+clean.join('\\n'):'');
 }
 async function diagnose(){
   $('tool_diag_out').textContent='در حال بررسی...';
   const d=await fetch('/api/tools/diagnose',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({host:$('tool_host').value})}).then(r=>r.json());
-  $('tool_diag_out').textContent=(d.checks||[]).map(c=>(c.ok?'✅ ':'❌ ')+c.name+': '+c.detail+' ('+c.ms+'ms)').join('\n');
+  $('tool_diag_out').textContent=(d.checks||[]).map(c=>(c.ok?'✅ ':'❌ ')+c.name+': '+c.detail+' ('+c.ms+'ms)').join('\\n');
 }
 async function aiCheck(){
   $('tool_ai_out').textContent='در حال بررسی...';
   const d=await fetch('/api/tools/ai-check').then(r=>r.json());
-  $('tool_ai_out').textContent=(d.results||[]).map(r=>(r.dns_ok?'✅ ':'❌ ')+r.name+' ('+r.ms+'ms)').join('\n')+'\n'+(d.note||'');
+  $('tool_ai_out').textContent=(d.results||[]).map(r=>(r.dns_ok?'✅ ':'❌ ')+r.name+' ('+r.ms+'ms)').join('\\n')+'\\n'+(d.note||'');
 }
 async function checkUpdates(){
   const d=await fetch('/api/updates').then(r=>r.json());
-  $('tool_updates_out').textContent='نسخه پنل: '+d.version+'\n'+(d.commits||[]).map(c=>c.sha+' '+c.message).join('\n');
+  $('tool_updates_out').textContent='نسخه پنل: '+d.version+'\\n'+(d.commits||[]).map(c=>c.sha+' '+c.message).join('\\n');
 }
 async function showAudit(){
   const d=await fetch('/api/audit').then(r=>r.json());
-  $('tool_updates_out').textContent=(d.logs||[]).map(l=>new Date(l.created_at*1000).toLocaleString('fa-IR')+' · '+l.action+' · '+l.detail).join('\n')||'فعالیتی ثبت نشده است.';
+  $('tool_updates_out').textContent=(d.logs||[]).map(l=>new Date(l.created_at*1000).toLocaleString('fa-IR')+' · '+l.action+' · '+l.detail).join('\\n')||'فعالیتی ثبت نشده است.';
 }
 load();
 </script></body></html>`;
