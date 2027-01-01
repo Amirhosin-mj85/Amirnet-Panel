@@ -5,7 +5,7 @@ import { connect } from "cloudflare:sockets";
 
 const BRAND = "Amirnet";
 const BRAND_FA = "امیرنت";
-const VERSION = "2.1.1";
+const VERSION = "2.2.0";
 
 /* ---------------- helpers ---------------- */
 const enc = new TextEncoder();
@@ -699,6 +699,9 @@ function panelPage() {
     <p><small>در فایرفاکس: Settings ← General ← Network Settings ← Manual proxy configuration؛ SOCKS Host را 127.0.0.1 و Port را 2080 بگذارید (با برنامه sing-box/Hiddify) و Proxy DNS را فعال کنید. برای DoH: Privacy &amp; Security ← DNS over HTTPS ← Cloudflare.</small></p></div>
   <div class="card"><b>🛡️ سایفون (Psiphon)</b>
     <p><small>سایفون را فقط از منبع رسمی خودش بگیرید: <a href="https://psiphon.ca" target="_blank" rel="noopener">psiphon.ca</a> — نسخه دست‌کاری‌شده نصب نکنید.</small></p></div>
+  <div class="card"><b>🔐 مدیر، رمز و حریم خصوصی</b>
+    <p><small>ورود مدیر با رمز محافظت می‌شود؛ بعد از ۵ تلاش اشتباه، ورود ۱۰ دقیقه قفل می‌شود. نشست مدیر ۱۲ ساعت اعتبار دارد و کوکی آن HttpOnly و Secure است. داده‌ها فقط در دیتابیس D1 خودتان روی کلودفلر نگه داشته می‌شوند و به هیچ جای دیگری فرستاده نمی‌شوند. برای تغییر رمز مدیر، در کلودفلر بخش Workers ← amirnet-panel ← Settings ← Variables and Secrets مقدار ADMIN_PASSWORD را عوض کنید.</small></p>
+    <div class="row"><button class="ghost" onclick="logout()">خروج امن مدیر</button></div></div>
   <div class="card"><b>🔔 بروزرسانی‌ها و گزارش فعالیت</b>
     <p><small>آخرین تغییرات مخزن گیت‌هاب امیرنت و فعالیت‌های مدیر.</small></p>
     <div class="row"><button onclick="checkUpdates()">بررسی بروزرسانی</button>
