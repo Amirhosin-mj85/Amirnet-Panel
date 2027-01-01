@@ -5,7 +5,7 @@ import { connect } from "cloudflare:sockets";
 
 const BRAND = "Amirnet";
 const BRAND_FA = "امیرنت";
-const VERSION = "1.0.0";
+const VERSION = "2.0.0";
 
 /* ---------------- helpers ---------------- */
 const enc = new TextEncoder();
@@ -72,11 +72,22 @@ async function ensureSchema(env) {
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
     )`),
+    env.DB.prepare(`CREATE TABLE IF NOT EXISTS audit_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      action TEXT NOT NULL,
+      detail TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL
+    )`),
+    env.DB.prepare(`CREATE TABLE IF NOT EXISTS login_attempts (
+      ip_hash TEXT PRIMARY KEY,
+      fails INTEGER NOT NULL DEFAULT 0,
+      last_at INTEGER NOT NULL
+    )`),
   ]);
   schemaReady = true;
 }
 async function getSettings(env) {
-  const defaults = { clean_ips: "", sni: "", fingerprint: "chrome", remark_prefix: BRAND };
+  const defaults = { clean_ips: "", sni: "", fingerprint: "chrome", remark_prefix: BRAND, dns_profile: "cloudflare", operator: "all", locations: "", emergency_ips: "", fragment: "" };
   if (!env.DB) return defaults;
   const { results } = await env.DB.prepare("SELECT key, value FROM settings").all();
   for (const r of results || []) if (r.key in defaults) defaults[r.key] = r.value;
@@ -119,27 +130,89 @@ async function isAdmin(req, env) {
 }
 
 /* ---------------- config generation ---------------- */
+const OPERATOR_PRESETS = {
+  all: { label: "همه اپراتورها", fragment: "" },
+  mci: { label: "همراه اول", fragment: "10-20,10-20,tlshello" },
+  irancell: { label: "ایرانسل", fragment: "10-30,10-20,tlshello" },
+  rightel: { label: "رایتل", fragment: "20-40,10-20,tlshello" },
+  mokhaberat: { label: "مخابرات", fragment: "" },
+  shatel: { label: "شاتل", fragment: "" },
+  asiatech: { label: "آسیاتک", fragment: "" },
+};
+const DNS_PROFILES = {
+  cloudflare: { label: "Cloudflare", doh: "https://cloudflare-dns.com/dns-query", dns: "1.1.1.1" },
+  google: { label: "Google", doh: "https://dns.google/resolve", dns: "8.8.8.8" },
+  quad9: { label: "Quad9", doh: "https://dns.quad9.net/dns-query", dns: "9.9.9.9" },
+  shecan: { label: "شکن (داخلی)", doh: "", dns: "178.22.122.100" },
+  electro: { label: "الکترو (داخلی)", doh: "", dns: "78.157.42.100" },
+};
+function parseLocations(settings, host) {
+  const locs = [];
+  for (const line of String(settings.locations || "").split(/\n+/)) {
+    const parts = line.split("|").map((x) => x.trim());
+    if (parts.length >= 2 && parts[1]) locs.push({ label: parts[0] || "موقعیت", address: parts[1], sni: parts[2] || "" });
+  }
+  if (locs.length) return locs;
+  const ips = (settings.clean_ips || "").split(/[\s,]+/).map((x) => x.trim()).filter(Boolean);
+  const emergency = (settings.emergency_ips || "").split(/[\s,]+/).map((x) => x.trim()).filter(Boolean);
+  const out = (ips.length ? ips : [host]).map((address) => ({ label: "", address, sni: "" }));
+  for (const address of emergency) out.push({ label: "اضطراری", address, sni: "" });
+  return out;
+}
 function buildConfigs(u, host, settings) {
-  const sni = settings.sni || host;
   const fp = settings.fingerprint || "chrome";
   const prefix = settings.remark_prefix || BRAND;
-  const ips = (settings.clean_ips || "")
-    .split(/[\s,]+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-  const addresses = ips.length ? ips : [host];
+  const preset = OPERATOR_PRESETS[settings.operator] || OPERATOR_PRESETS.all;
+  const fragment = settings.fragment || preset.fragment;
   const lines = [];
-  for (const addr of addresses) {
-    const remark = encodeURIComponent(`${prefix}-${u.name}`);
+  for (const loc of parseLocations(settings, host)) {
+    const sni = loc.sni || settings.sni || host;
+    const remark = encodeURIComponent(`${prefix}-${u.name}${loc.label ? "-" + loc.label : ""}`);
     const path = encodeURIComponent(`/ws/${u.id}`);
-    lines.push(
-      `vless://${u.id}@${addr}:443?encryption=none&security=tls&sni=${sni}&fp=${fp}&type=ws&host=${host}&path=${path}#${remark}`
-    );
-    lines.push(
-      `trojan://${u.id}@${addr}:443?security=tls&sni=${sni}&fp=${fp}&type=ws&host=${host}&path=${path}#${remark}`
-    );
+    const frag = fragment ? `&fragment=${encodeURIComponent(fragment)}` : "";
+    lines.push(`vless://${u.id}@${loc.address}:443?encryption=none&security=tls&sni=${sni}&fp=${fp}&type=ws&host=${host}&path=${path}${frag}#${remark}`);
+    lines.push(`trojan://${u.id}@${loc.address}:443?security=tls&sni=${sni}&fp=${fp}&type=ws&host=${host}&path=${path}${frag}#${remark}`);
   }
-  return lines;
+  return [...new Set(lines)];
+}
+function buildClash(u, host, settings) {
+  const fp = settings.fingerprint || "chrome";
+  const proxies = [];
+  for (const loc of parseLocations(settings, host)) {
+    const sni = loc.sni || settings.sni || host;
+    const name = `${BRAND}-${u.name}${loc.label ? "-" + loc.label : ""}`;
+    proxies.push(`  - {name: "${name}-VLESS", type: vless, server: ${loc.address}, port: 443, uuid: ${u.id}, network: ws, tls: true, servername: ${sni}, client-fingerprint: ${fp}, ws-opts: {path: /ws/${u.id}, headers: {Host: ${host}}}}`);
+    proxies.push(`  - {name: "${name}-Trojan", type: trojan, server: ${loc.address}, port: 443, password: ${u.id}, network: ws, sni: ${sni}, client-fingerprint: ${fp}, ws-opts: {path: /ws/${u.id}, headers: {Host: ${host}}}}`);
+  }
+  const dns = DNS_PROFILES[settings.dns_profile] || DNS_PROFILES.cloudflare;
+  return `mixed-port: 7890\nallow-lan: true\nmode: rule\ndns:\n  enable: true\n  nameserver: [${dns.dns}]\nproxies:\n${proxies.join("\n")}\nproxy-groups:\n  - {name: ${BRAND}, type: select, proxies: [DIRECT]}\nrules:\n  - MATCH,${BRAND}\n`;
+}
+function buildSingbox(u, host, settings) {
+  const outbounds = [];
+  for (const loc of parseLocations(settings, host)) {
+    const sni = loc.sni || settings.sni || host;
+    const tag = `${BRAND}-${u.name}${loc.label ? "-" + loc.label : ""}`;
+    outbounds.push({ type: "vless", tag: tag + "-VLESS", server: loc.address, server_port: 443, uuid: u.id, tls: { enabled: true, server_name: sni, utls: { enabled: true, fingerprint: settings.fingerprint || "chrome" } }, transport: { type: "ws", path: `/ws/${u.id}`, headers: { Host: host } } });
+    outbounds.push({ type: "trojan", tag: tag + "-Trojan", server: loc.address, server_port: 443, password: u.id, tls: { enabled: true, server_name: sni, utls: { enabled: true, fingerprint: settings.fingerprint || "chrome" } }, transport: { type: "ws", path: `/ws/${u.id}`, headers: { Host: host } } });
+  }
+  const dns = DNS_PROFILES[settings.dns_profile] || DNS_PROFILES.cloudflare;
+  return JSON.stringify({ log: { level: "info" }, dns: { servers: [{ tag: "dns", address: dns.doh || dns.dns }] }, inbounds: [{ type: "mixed", tag: "in", listen: "127.0.0.1", listen_port: 2080 }], outbounds: [...outbounds, { type: "direct", tag: "direct" }], route: { final: outbounds[0]?.tag || "direct" } }, null, 2);
+}
+function validateConfigs(text) {
+  const lines = String(text || "").split(/\s+/).map((x) => x.trim()).filter(Boolean);
+  const seen = new Set();
+  return lines.map((line) => {
+    const dup = seen.has(line);
+    seen.add(line);
+    let ok = false, protocol = "unknown", error = "";
+    try {
+      const url = new URL(line);
+      protocol = url.protocol.replace(":", "");
+      ok = ["vless", "trojan", "vmess", "ss", "hysteria2", "tuic"].includes(protocol) && !!url.hostname;
+      if (!ok) error = "پروتکل یا میزبان معتبر نیست";
+    } catch { error = "ساختار لینک معتبر نیست"; }
+    return { line, protocol, ok: ok && !dup, duplicate: dup, error: dup ? "تکراری" : error };
+  });
 }
 
 /* ---------------- proxy core (VLESS / Trojan over WebSocket) ---------------- */
@@ -353,6 +426,10 @@ async function handleWebSocket(req, env, ctx, uuid) {
   return new Response(null, { status: 101, webSocket: client });
 }
 
+async function audit(env, action, detail = "") {
+  try { await env.DB.prepare("INSERT INTO audit_logs (action, detail, created_at) VALUES (?, ?, ?)").bind(action, String(detail).slice(0, 300), nowSec()).run(); } catch {}
+}
+
 /* ---------------- API ---------------- */
 async function api(req, env, url) {
   const path = url.pathname;
@@ -360,9 +437,18 @@ async function api(req, env, url) {
   if (path === "/api/login" && method === "POST") {
     const { password } = await req.json().catch(() => ({}));
     if (!env.ADMIN_PASSWORD) return json({ ok: false, error: "ADMIN_PASSWORD secret is not set" }, 500);
+    const ipHash = await sha256hex(req.headers.get("cf-connecting-ip") || "unknown");
+    if (env.DB) {
+      const row = await env.DB.prepare("SELECT * FROM login_attempts WHERE ip_hash = ?").bind(ipHash).first().catch(() => null);
+      if (row && row.fails >= 5 && nowSec() - row.last_at < 600) return json({ ok: false, error: "تلاش زیاد؛ ۱۰ دقیقه صبر کنید" }, 429);
+    }
     const a = await sha256hex(String(password || ""));
     const b = await sha256hex(env.ADMIN_PASSWORD);
-    if (!timingSafeEqual(a, b)) return json({ ok: false, error: "رمز اشتباه است" }, 401);
+    if (!timingSafeEqual(a, b)) {
+      if (env.DB) await env.DB.prepare("INSERT INTO login_attempts (ip_hash, fails, last_at) VALUES (?, 1, ?) ON CONFLICT(ip_hash) DO UPDATE SET fails = fails + 1, last_at = excluded.last_at").bind(ipHash, nowSec()).run().catch(() => {});
+      return json({ ok: false, error: "رمز اشتباه است" }, 401);
+    }
+    if (env.DB) await env.DB.prepare("DELETE FROM login_attempts WHERE ip_hash = ?").bind(ipHash).run().catch(() => {});
     const session = await makeSession(env);
     return json({ ok: true }, 200, {
       "set-cookie": `amirnet_session=${encodeURIComponent(session)}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${7 * 86400}`,
@@ -388,6 +474,7 @@ async function api(req, env, url) {
     )
       .bind(id, name, Number(body.quota_gb) || 0, Number(body.expire_days) || 0, String(body.note || ""), nowSec())
       .run();
+    await audit(env, "user.create", name);
     return json({ ok: true, user: await getUser(env, id) });
   }
   const userMatch = path.match(/^\/api\/users\/([0-9a-f-]{36})(\/reset)?$/i);
@@ -414,7 +501,7 @@ async function api(req, env, url) {
       return json({ ok: true, user: await getUser(env, id) });
     }
     if (method === "DELETE") {
-      await env.DB.prepare("DELETE FROM users WHERE id = ?").bind(id).run();
+      await env.DB.prepare("DELETE FROM users WHERE id = ?").bind(id).run(); await audit(env, "user.delete", id);
       return json({ ok: true });
     }
   }
@@ -429,7 +516,7 @@ async function api(req, env, url) {
   }
   if (path === "/api/settings" && method === "PUT") {
     const body = await req.json().catch(() => ({}));
-    const allowed = ["clean_ips", "sni", "fingerprint", "remark_prefix"];
+    const allowed = ["clean_ips", "sni", "fingerprint", "remark_prefix", "dns_profile", "operator", "locations", "emergency_ips", "fragment"];
     const stmts = allowed
       .filter((k) => k in body)
       .map((k) =>
@@ -463,6 +550,52 @@ async function api(req, env, url) {
       count++;
     }
     return json({ ok: true, restored: count });
+  }
+  if (path === "/api/tools/validate" && method === "POST") {
+    const body = await req.json().catch(() => ({}));
+    const results = validateConfigs(body.text || "");
+    return json({ ok: true, total: results.length, valid: results.filter((r) => r.ok).length, results });
+  }
+  if (path === "/api/tools/diagnose" && method === "POST") {
+    const body = await req.json().catch(() => ({}));
+    const host = String(body.host || url.hostname).replace(/^https?:\/\//, "").split("/")[0];
+    const checks = [];
+    const t0 = Date.now();
+    try {
+      const r = await fetch(`https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(host)}&type=A`, { headers: { accept: "application/dns-json" } });
+      const d = await r.json();
+      checks.push({ name: "DNS", ok: !!(d.Answer && d.Answer.length), detail: (d.Answer || []).map((a) => a.data).join(", ") || "پاسخی نیست", ms: Date.now() - t0 });
+    } catch (e) { checks.push({ name: "DNS", ok: false, detail: String(e.message || e), ms: Date.now() - t0 }); }
+    const t1 = Date.now();
+    try {
+      const r = await fetch(`https://${host}/health`, { signal: AbortSignal.timeout(8000) });
+      checks.push({ name: "HTTPS/TLS", ok: r.status < 500, detail: "HTTP " + r.status, ms: Date.now() - t1 });
+    } catch (e) { checks.push({ name: "HTTPS/TLS", ok: false, detail: String(e.message || e), ms: Date.now() - t1 }); }
+    return json({ ok: true, host, checks, dns_profiles: DNS_PROFILES, operators: OPERATOR_PRESETS });
+  }
+  if (path === "/api/tools/ai-check" && method === "GET") {
+    const services = [["ChatGPT", "chatgpt.com"], ["Gemini", "gemini.google.com"], ["Claude", "claude.ai"], ["Meta AI", "www.meta.ai"]];
+    const results = [];
+    for (const [name, host] of services) {
+      const t = Date.now();
+      try {
+        const r = await fetch(`https://cloudflare-dns.com/dns-query?name=${host}&type=A`, { headers: { accept: "application/dns-json" } });
+        const d = await r.json();
+        results.push({ name, host, dns_ok: !!(d.Answer && d.Answer.length), ms: Date.now() - t });
+      } catch { results.push({ name, host, dns_ok: false, ms: Date.now() - t }); }
+    }
+    return json({ ok: true, results, note: "این بررسی DNS از سمت سرور است؛ دسترسی نهایی به هر سرویس به کشور و قوانین همان سرویس بستگی دارد." });
+  }
+  if (path === "/api/updates" && method === "GET") {
+    try {
+      const r = await fetch("https://api.github.com/repos/Amirhosin-mj85/Amirnet-Panel/commits?per_page=5", { headers: { "user-agent": "Amirnet-Panel" } });
+      const d = await r.json();
+      return json({ ok: true, version: VERSION, commits: Array.isArray(d) ? d.map((c) => ({ sha: c.sha.slice(0, 7), message: c.commit.message.split("\n")[0], date: c.commit.author.date })) : [] });
+    } catch (e) { return json({ ok: false, error: String(e.message || e) }, 502); }
+  }
+  if (path === "/api/audit" && method === "GET") {
+    const { results } = await env.DB.prepare("SELECT * FROM audit_logs ORDER BY id DESC LIMIT 50").all();
+    return json({ ok: true, logs: results || [] });
   }
   return json({ ok: false, error: "not found" }, 404);
 }
@@ -525,6 +658,32 @@ function panelPage() {
 <div class="stats" id="stats"></div>
 <div style="margin-top:16px"><input id="search" placeholder="جست‌وجوی کاربر..." oninput="render()"></div>
 <div class="grid" id="users"></div>
+<h2 style="margin-top:28px">🧰 مرکز ابزار امیرنت</h2>
+<div class="grid">
+  <div class="card"><b>🔧 مونتاژ، رفرنس و تعمیر کانفیگ</b>
+    <p><small>کانفیگ‌ها را اینجا بچسبانید تا اعتبار، تکراری‌ها و خطاها بررسی و نسخه تمیز ساخته شود.</small></p>
+    <textarea id="tool_configs" rows="4" class="mono" placeholder="vless://..."></textarea>
+    <div class="row"><button onclick="validateConfigs()">بررسی و تعمیر</button></div>
+    <pre id="tool_validate_out" class="mono" style="white-space:pre-wrap"></pre></div>
+  <div class="card"><b>🩺 عیب‌یابی اتصال و DNS</b>
+    <p><small>DNS و HTTPS/TLS دامنه پنل یا دامنه دلخواه بررسی می‌شود.</small></p>
+    <input id="tool_host" class="mono" placeholder="دامنه (خالی یعنی دامنه پنل)">
+    <div class="row"><button onclick="diagnose()">شروع عیب‌یابی</button></div>
+    <pre id="tool_diag_out" style="white-space:pre-wrap"></pre></div>
+  <div class="card"><b>🤖 مرکز اتصال هوش مصنوعی</b>
+    <p><small>بررسی DNS سرویس‌های ChatGPT، Gemini، Claude و Meta AI از سمت سرور.</small></p>
+    <div class="row"><button onclick="aiCheck()">بررسی سرویس‌های هوش مصنوعی</button></div>
+    <pre id="tool_ai_out" style="white-space:pre-wrap"></pre></div>
+  <div class="card"><b>🦊 فایرفاکس و مرورگر</b>
+    <p><small>در فایرفاکس: Settings ← General ← Network Settings ← Manual proxy configuration؛ SOCKS Host را 127.0.0.1 و Port را 2080 بگذارید (با برنامه sing-box/Hiddify) و Proxy DNS را فعال کنید. برای DoH: Privacy &amp; Security ← DNS over HTTPS ← Cloudflare.</small></p></div>
+  <div class="card"><b>🛡️ سایفون (Psiphon)</b>
+    <p><small>سایفون را فقط از منبع رسمی خودش بگیرید: <a href="https://psiphon.ca" target="_blank" rel="noopener">psiphon.ca</a> — نسخه دست‌کاری‌شده نصب نکنید.</small></p></div>
+  <div class="card"><b>🔔 بروزرسانی‌ها و گزارش فعالیت</b>
+    <p><small>آخرین تغییرات مخزن گیت‌هاب امیرنت و فعالیت‌های مدیر.</small></p>
+    <div class="row"><button onclick="checkUpdates()">بررسی بروزرسانی</button>
+    <button class="ghost" onclick="showAudit()">گزارش فعالیت</button></div>
+    <pre id="tool_updates_out" style="white-space:pre-wrap"></pre></div>
+</div>
 <p><small>لینک اشتراک هر کاربر را در برنامه‌هایی مثل Hiddify، v2rayNG یا Streisand وارد کنید. صفحه وضعیت هر کاربر هم با لینک «وضعیت» در دسترس خودش است.</small></p>
 </div>
 
@@ -548,6 +707,15 @@ function panelPage() {
 <label>اثر انگشت مرورگر (Fingerprint)</label>
 <select id="s_fingerprint"><option>chrome</option><option>firefox</option><option>safari</option><option>edge</option><option>random</option></select>
 <label>پیشوند نام کانفیگ</label><input id="s_remark_prefix">
+<label>اپراتور (پیش‌تنظیم فرگمنت)</label>
+<select id="s_operator"><option value="all">همه اپراتورها / خودکار</option><option value="mci">همراه اول</option><option value="irancell">ایرانسل</option><option value="rightel">رایتل</option><option value="mokhaberat">مخابرات</option><option value="shatel">شاتل</option><option value="asiatech">آسیاتک</option></select>
+<label>پروفایل DNS</label>
+<select id="s_dns_profile"><option value="cloudflare">Cloudflare (بین‌المللی)</option><option value="google">Google (بین‌المللی)</option><option value="quad9">Quad9 (بین‌المللی)</option><option value="shecan">شکن (داخلی/ملی)</option><option value="electro">الکترو (داخلی/ملی)</option></select>
+<label>موقعیت‌ها / کشور ثابت (هر خط: نام کشور|آدرس یا آی‌پی|SNI اختیاری)</label>
+<textarea id="s_locations" rows="3" class="mono" placeholder="آلمان|104.16.0.1|"></textarea>
+<label>آی‌پی‌های اضطراری (هر خط یکی)</label>
+<textarea id="s_emergency_ips" rows="2" class="mono"></textarea>
+<label>فرگمنت دستی (خالی یعنی پیش‌تنظیم اپراتور)</label><input id="s_fragment" class="mono" placeholder="10-20,10-20,tlshello">
 <div class="row"><button onclick="saveSettings()">ذخیره تنظیمات</button>
 <button class="ghost" onclick="closeModal('settingsModal')">بستن</button></div>
 </div></div>
@@ -604,9 +772,10 @@ async function delUser(id){if(!confirm('این کاربر حذف شود؟'))retu
 async function resetUser(id){if(!confirm('مصرف و زمان این کاربر ریست شود؟'))return;await fetch('/api/users/'+id+'/reset',{method:'POST'});load()}
 async function openSettings(){const d=await fetch('/api/settings').then(r=>r.json());const s=d.settings||{};
   $('s_clean_ips').value=s.clean_ips||'';$('s_sni').value=s.sni||'';$('s_fingerprint').value=s.fingerprint||'chrome';$('s_remark_prefix').value=s.remark_prefix||'Amirnet';
+  $('s_operator').value=s.operator||'all';$('s_dns_profile').value=s.dns_profile||'cloudflare';$('s_locations').value=s.locations||'';$('s_emergency_ips').value=s.emergency_ips||'';$('s_fragment').value=s.fragment||'';
   $('settingsModal').classList.add('open')}
 async function saveSettings(){
-  const body={clean_ips:$('s_clean_ips').value,sni:$('s_sni').value,fingerprint:$('s_fingerprint').value,remark_prefix:$('s_remark_prefix').value};
+  const body={clean_ips:$('s_clean_ips').value,sni:$('s_sni').value,fingerprint:$('s_fingerprint').value,remark_prefix:$('s_remark_prefix').value,operator:$('s_operator').value,dns_profile:$('s_dns_profile').value,locations:$('s_locations').value,emergency_ips:$('s_emergency_ips').value,fragment:$('s_fragment').value};
   await fetch('/api/settings',{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
   closeModal('settingsModal');alert('تنظیمات ذخیره شد ✅')}
 async function backup(){const d=await fetch('/api/backup').then(r=>r.json());
@@ -617,6 +786,29 @@ $('restoreFile').onchange=async e=>{const f=e.target.files[0];if(!f)return;
   const d=await fetch('/api/restore',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}).then(r=>r.json());
   alert(d.ok?('بازیابی شد: '+d.restored+' کاربر'):(d.error||'خطا'));load()};
 async function logout(){await fetch('/api/logout',{method:'POST'});location.reload()}
+async function validateConfigs(){
+  const d=await fetch('/api/tools/validate',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({text:$('tool_configs').value})}).then(r=>r.json());
+  const clean=(d.results||[]).filter(r=>r.ok).map(r=>r.line);
+  $('tool_validate_out').textContent='کل: '+d.total+' · سالم و یکتا: '+d.valid+'\n'+(d.results||[]).map(r=>(r.ok?'✅ ':'❌ ')+r.protocol+' '+(r.error||'')).join('\n')+(clean.length?'\n\nنسخه تمیز:\n'+clean.join('\n'):'');
+}
+async function diagnose(){
+  $('tool_diag_out').textContent='در حال بررسی...';
+  const d=await fetch('/api/tools/diagnose',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({host:$('tool_host').value})}).then(r=>r.json());
+  $('tool_diag_out').textContent=(d.checks||[]).map(c=>(c.ok?'✅ ':'❌ ')+c.name+': '+c.detail+' ('+c.ms+'ms)').join('\n');
+}
+async function aiCheck(){
+  $('tool_ai_out').textContent='در حال بررسی...';
+  const d=await fetch('/api/tools/ai-check').then(r=>r.json());
+  $('tool_ai_out').textContent=(d.results||[]).map(r=>(r.dns_ok?'✅ ':'❌ ')+r.name+' ('+r.ms+'ms)').join('\n')+'\n'+(d.note||'');
+}
+async function checkUpdates(){
+  const d=await fetch('/api/updates').then(r=>r.json());
+  $('tool_updates_out').textContent='نسخه پنل: '+d.version+'\n'+(d.commits||[]).map(c=>c.sha+' '+c.message).join('\n');
+}
+async function showAudit(){
+  const d=await fetch('/api/audit').then(r=>r.json());
+  $('tool_updates_out').textContent=(d.logs||[]).map(l=>new Date(l.created_at*1000).toLocaleString('fa-IR')+' · '+l.action+' · '+l.detail).join('\n')||'فعالیتی ثبت نشده است.';
+}
 load();
 </script></body></html>`;
 }
@@ -671,6 +863,10 @@ async function handleFetch(req, env, ctx) {
       const u = await getUser(env, subMatch[1]);
       if (!u) return new Response("not found", { status: 404 });
       const settings = await getSettings(env);
+      const format = url.searchParams.get("format") || "base64";
+      if (format === "clash") return new Response(buildClash(u, url.hostname, settings), { headers: { "content-type": "text/yaml; charset=utf-8" } });
+      if (format === "singbox") return new Response(buildSingbox(u, url.hostname, settings), { headers: { "content-type": "application/json; charset=utf-8" } });
+      if (format === "plain") return new Response(buildConfigs(u, url.hostname, settings).join("\n"), { headers: { "content-type": "text/plain; charset=utf-8" } });
       const lines = buildConfigs(u, url.hostname, settings);
       const total = Math.floor((u.quota_gb || 0) * 1024 ** 3);
       return new Response(b64encode(lines.join("\n")), {
