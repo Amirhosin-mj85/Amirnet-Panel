@@ -5,7 +5,7 @@ import { connect } from "cloudflare:sockets";
 
 const BRAND = "Amirnet";
 const BRAND_FA = "امیرنت";
-const VERSION = "2.0.0";
+const VERSION = "2.1.0";
 
 /* ---------------- helpers ---------------- */
 const enc = new TextEncoder();
@@ -159,7 +159,15 @@ function parseLocations(settings, host) {
   for (const address of emergency) out.push({ label: "اضطراری", address, sni: "" });
   return out;
 }
-function buildConfigs(u, host, settings) {
+const AI_PROFILES = {
+  muse: { label: "Muse", fa: "میوز و ایجنت‌ها", dns: "cloudflare" },
+  chatgpt: { label: "ChatGPT", fa: "چت‌جی‌پی‌تی", dns: "cloudflare" },
+  gemini: { label: "Gemini", fa: "جمینای و گوگل فلو", dns: "google" },
+  claude: { label: "Claude", fa: "کلود", dns: "cloudflare" },
+  meta: { label: "MetaAI", fa: "متا هوش مصنوعی", dns: "cloudflare" },
+  agents: { label: "Agents", fa: "ایجنت‌ها و وب‌گردی", dns: "quad9" },
+};
+function buildConfigs(u, host, settings, profile = "") {
   const fp = settings.fingerprint || "chrome";
   const prefix = settings.remark_prefix || BRAND;
   const preset = OPERATOR_PRESETS[settings.operator] || OPERATOR_PRESETS.all;
@@ -167,7 +175,8 @@ function buildConfigs(u, host, settings) {
   const lines = [];
   for (const loc of parseLocations(settings, host)) {
     const sni = loc.sni || settings.sni || host;
-    const remark = encodeURIComponent(`${prefix}-${u.name}${loc.label ? "-" + loc.label : ""}`);
+    const ai = AI_PROFILES[profile];
+    const remark = encodeURIComponent(`${prefix}-${u.name}${loc.label ? "-" + loc.label : ""}${ai ? "-" + ai.label : ""}`);
     const path = encodeURIComponent(`/ws/${u.id}`);
     const frag = fragment ? `&fragment=${encodeURIComponent(fragment)}` : "";
     lines.push(`vless://${u.id}@${loc.address}:443?encryption=none&security=tls&sni=${sni}&fp=${fp}&type=ws&host=${host}&path=${path}${frag}#${remark}`);
@@ -670,9 +679,19 @@ function panelPage() {
     <input id="tool_host" class="mono" placeholder="دامنه (خالی یعنی دامنه پنل)">
     <div class="row"><button onclick="diagnose()">شروع عیب‌یابی</button></div>
     <pre id="tool_diag_out" style="white-space:pre-wrap"></pre></div>
-  <div class="card"><b>🤖 مرکز اتصال هوش مصنوعی</b>
-    <p><small>بررسی DNS سرویس‌های ChatGPT، Gemini، Claude و Meta AI از سمت سرور.</small></p>
-    <div class="row"><button onclick="aiCheck()">بررسی سرویس‌های هوش مصنوعی</button></div>
+  <div class="card"><b>🤖 قسمت ویژه میوز، ایجنت‌ها و غول‌های هوش مصنوعی</b>
+    <p><small>برای هر کاربر، لینک اشتراک اختصاصی هر سرویس ساخته می‌شود؛ کاربر را انتخاب و لینک را کپی کنید.</small></p>
+    <select id="ai_user"></select>
+    <div class="row">
+      <button onclick="copyAiSub('muse')">میوز و ایجنت‌ها</button>
+      <button class="ghost" onclick="copyAiSub('chatgpt')">ChatGPT</button>
+      <button class="ghost" onclick="copyAiSub('gemini')">Gemini و Flow</button>
+      <button class="ghost" onclick="copyAiSub('claude')">Claude</button>
+      <button class="ghost" onclick="copyAiSub('meta')">Meta AI</button>
+      <button class="ghost" onclick="copyAiSub('agents')">ایجنت و وب‌گردی</button>
+    </div>
+    <p><small>بررسی DNS سرویس‌ها از سمت سرور:</small></p>
+    <div class="row"><button class="ghost" onclick="aiCheck()">بررسی سرویس‌های هوش مصنوعی</button></div>
     <pre id="tool_ai_out" style="white-space:pre-wrap"></pre></div>
   <div class="card"><b>🦊 فایرفاکس و مرورگر</b>
     <p><small>در فایرفاکس: Settings ← General ← Network Settings ← Manual proxy configuration؛ SOCKS Host را 127.0.0.1 و Port را 2080 بگذارید (با برنامه sing-box/Hiddify) و Proxy DNS را فعال کنید. برای DoH: Privacy &amp; Security ← DNS over HTTPS ← Cloudflare.</small></p></div>
@@ -738,6 +757,7 @@ async function load(){
 }
 function render(){
   const q=$('search').value.trim();
+  $('ai_user').innerHTML=USERS.map(u=>'<option value="'+u.id+'">'+escapeHtml(u.name)+'</option>').join('');
   $('users').innerHTML=USERS.filter(u=>!q||u.name.includes(q)).map(u=>{
     const quota=u.quota_gb*1073741824, pct=quota?Math.min(100,u.used_bytes/quota*100):0;
     const [label,cls]=stateFa[u.state]||[u.state,''];
@@ -755,6 +775,11 @@ function render(){
     '<button class="ghost" onclick="resetUser(\\''+u.id+'\\')">ریست مصرف</button>'+
     '<button class="danger" onclick="delUser(\\''+u.id+'\\')">حذف</button></div></div>';
   }).join('')||'<div class="card">هنوز کاربری ساخته نشده است.</div>';
+}
+function copyAiSub(profile){
+  const id=$('ai_user').value;
+  if(!id) return alert('اول یک کاربر بسازید');
+  copyText(location.origin+'/sub/'+id+'?profile='+profile);
 }
 function escapeHtml(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 async function copyText(t){await navigator.clipboard.writeText(t);alert('کپی شد ✅')}
@@ -866,8 +891,9 @@ async function handleFetch(req, env, ctx) {
       const format = url.searchParams.get("format") || "base64";
       if (format === "clash") return new Response(buildClash(u, url.hostname, settings), { headers: { "content-type": "text/yaml; charset=utf-8" } });
       if (format === "singbox") return new Response(buildSingbox(u, url.hostname, settings), { headers: { "content-type": "application/json; charset=utf-8" } });
-      if (format === "plain") return new Response(buildConfigs(u, url.hostname, settings).join("\n"), { headers: { "content-type": "text/plain; charset=utf-8" } });
-      const lines = buildConfigs(u, url.hostname, settings);
+      const profile = url.searchParams.get("profile") || "";
+      if (format === "plain") return new Response(buildConfigs(u, url.hostname, settings, profile).join("\n"), { headers: { "content-type": "text/plain; charset=utf-8" } });
+      const lines = buildConfigs(u, url.hostname, settings, profile);
       const total = Math.floor((u.quota_gb || 0) * 1024 ** 3);
       return new Response(b64encode(lines.join("\n")), {
         headers: {
